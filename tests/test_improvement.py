@@ -168,6 +168,72 @@ class TestImprovement(unittest.TestCase):
         self.assertGreaterEqual(body["dataset_products"], 261)
         self.assertEqual(body["cached_external_products"], 2)
 
+    def test_maggi_and_parleg_variants_remain_distinct(self):
+        maggi_70 = self.client.get("/product/8901058851298").json()["product"]
+        maggi_alt_70 = self.client.get("/product/8901058022193").json()["product"]
+        maggi_280 = self.client.get("/product/8901058000269").json()["product"]
+        maggi_75 = self.client.get("/product/8901058017687").json()["product"]
+        maggi_magic = self.client.get("/product/89080153").json()["product"]
+
+        self.assertEqual(maggi_70["eco_score"], 63)
+        self.assertEqual(maggi_alt_70["eco_score"], 65)
+        self.assertEqual(maggi_280["quantity"], "280g")
+        self.assertIsNone(maggi_280["eco_score"])
+        self.assertEqual(maggi_75["eco_score"], 58)
+        self.assertEqual(maggi_magic["quantity"], "6g")
+        self.assertEqual(maggi_magic["nutriscore_status"], "not_applicable")
+
+        parle_32 = self.client.get("/product/8901719112683").json()["product"]
+        parle_45 = self.client.get("/product/8901719134845").json()["product"]
+        parle_800 = self.client.get("/product/8901719131219").json()["product"]
+        self.assertEqual(parle_32["quantity"], "32 g")
+        self.assertIsNone(parle_32["eco_score"])
+        self.assertEqual(parle_45["eco_score"], 37)
+        self.assertEqual(parle_800["eco_score"], 47)
+        self.assertEqual(parle_800["quantity"], "800g")
+        self.fetch.assert_not_called()
+
+    def test_external_record_rejects_mismatched_barcode(self):
+        self.mock.stop()
+        try:
+            request = httpx.Request("GET", "https://world.openfoodfacts.org")
+            mismatched_payload = {
+                "status": 1,
+                "code": "9999999999999",
+                "product": {"code": "9999999999999", "product_name": "Wrong Brand Substitute"},
+            }
+            with patch(
+                "app.services.open_food_facts_service.httpx.get",
+                return_value=httpx.Response(200, json=mismatched_payload, request=request),
+            ):
+                with self.assertRaises(ExternalAPITimeoutException):
+                    OpenFoodFactsService.fetch_by_barcode("8901058999999")
+        finally:
+            self.mock.start()
+
+    def test_not_applicable_grade_f_and_wfn_water_metrics(self):
+        kinley = self.client.get("/product/8901764082405").json()
+        self.assertEqual(kinley["environment"]["provenance"], "not_applicable")
+        self.assertEqual(kinley["product"]["eco_score_provenance_label"], "Not applicable")
+
+        salt = self.client.get("/product/8904043901015").json()
+        self.assertEqual(salt["nutrition"]["nutriscore_status"], "not_applicable")
+        self.assertEqual(salt["product"]["nutriscore_grade"], "Not applicable")
+
+        oats = self.client.get("/product/8901088213608").json()
+        self.assertEqual(oats["environment"]["water"]["numeric_value"], 2416)
+        self.assertEqual(oats["environment"]["water"]["status"], "category_baseline")
+
+        milk = self.client.get("/product/8901262260121").json()
+        self.assertEqual(milk["environment"]["water"]["numeric_value"], 1020)
+
+        peanut = self.client.get("/product/8908010900070").json()
+        self.assertEqual(peanut["environment"]["water"]["numeric_value"], 3974)
+
+        grade_f = SustainabilityEngine.evaluate({"ecoscore_grade": "f", "ecoscore_score": 12})
+        self.assertEqual(grade_f["eco_score_grade"], "f")
+        self.assertEqual(grade_f["eco_score_numeric"], 12)
+
 
 if __name__ == "__main__":
     unittest.main()

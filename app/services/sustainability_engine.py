@@ -71,10 +71,13 @@ class SustainabilityEngine:
         eco_provenance_label: str = "Unavailable"
         eco_explanation: str = "Environmental score not available for this exact product in current trusted registries."
 
-        # Clean grade
+        # Clean grade (supports Open Food Facts A-F plus not-applicable)
         clean_grade: Optional[str] = None
-        if eco_grade and str(eco_grade).strip().lower() in ["a", "b", "c", "d", "e"]:
-            clean_grade = str(eco_grade).strip().lower()
+        raw_grade_norm = str(eco_grade).strip().lower() if eco_grade else ""
+        if raw_grade_norm in ["a", "b", "c", "d", "e", "f"]:
+            clean_grade = raw_grade_norm
+        elif raw_grade_norm == "not-applicable":
+            clean_grade = "not-applicable"
 
         # Strict numeric score: ONLY accept officially provided integer score
         if raw_eco_score is not None:
@@ -85,10 +88,15 @@ class SustainabilityEngine:
             except (ValueError, TypeError, OverflowError):
                 eco_score_num = None
 
-        if clean_grade and eco_score_num is not None:
+        if clean_grade == "not-applicable":
+            eco_score_num = None
+            eco_provenance = "not_applicable"
+            eco_provenance_label = "Not applicable"
+            eco_explanation = "Environmental Score (Green-Score) is marked not applicable for this product category in Open Food Facts (e.g., bottled water, beverages, or single-mineral seasonings)."
+        elif clean_grade and eco_score_num is not None:
             eco_provenance = "official_calculated"
             eco_provenance_label = "Official calculated value"
-            eco_explanation = f"Source-reported Environmental Score ({eco_score_num}/100, Grade {clean_grade.upper()}) provided by the product registry."
+            eco_explanation = f"Source-reported Environmental Score ({eco_score_num}/100, Grade {clean_grade.upper()}) provided by Open Food Facts / Agribalyse."
         elif clean_grade and eco_score_num is None:
             # ONLY grade is published, DO NOT invent a numeric score!
             eco_provenance = "official_grade_only"
@@ -216,38 +224,25 @@ class SustainabilityEngine:
             }
 
         # ==============================================================
-        # 5. Water Impact (DO NOT INVENT 350, 450, 500, 5500 L!)
+        # 5. Water Impact (Strict Water Footprint Network Baselines Only)
         # ==============================================================
-        # A deliberately narrow, reviewed category mapping demonstrates a supported
-        # reference without misrepresenting it as brand/factory water consumption.
-        if (str(raw_product.get("barcode")) == "8901725121181"
-                and str(raw_product.get("category")).strip().lower() == "whole wheat flours"
-                and str(raw_product.get("ingredients_text")).strip().lower() == "whole wheat"):
-            water_metric = {
-                "value": "1,849 L/kg", "numeric_value": 1849, "unit": "L/kg",
-                "type": "CATEGORY_LCA_BASELINE", "status": "category_baseline",
-                "provenance_label": "Global wheat-flour reference",
-                "methodology": "Global average for wheat flour, 1996–2005: green 1,292; blue 347; grey 210 L/kg. Not measured for this SKU or its factory.",
-                "confidence": "reference", "source": "Mekonnen & Hoekstra (2011), Table 3",
-                "source_url": "https://www.waterfootprint.org/resources/Mekonnen-Hoekstra-2011-WaterFootprintCrops.pdf",
-                "reference_version": "1996–2005", "components": {"green": 1292, "blue": 347, "grey": 210}
-            }
-        else:
-            water_metric = {
-                "value": "Product-specific water impact unavailable", "unit": "",
-                "type": "UNAVAILABLE", "status": "unavailable",
-                "provenance_label": "Unavailable",
-                "methodology": "No reviewed water-footprint measurement or category reference matched this product.",
-                "confidence": "unavailable", "source": "Unavailable"
-            }
+        water_metric = cls._evaluate_water_reference(raw_product)
 
         # ==============================================================
         # 6. Nutri-Score & NOVA
         # ==============================================================
         nutriscore_grade = None
+        nutriscore_status = "unavailable"
         nutri = raw_product.get("nutriscore_grade") or raw_product.get("nutrition_grade")
-        if nutri and str(nutri).strip().lower() in ["a", "b", "c", "d", "e"]:
-            nutriscore_grade = str(nutri).strip().upper()
+        nutri_norm = str(nutri).strip().lower() if nutri else ""
+        source_lower = str(raw_product.get("source") or "").lower()
+        if nutri_norm in ["a", "b", "c", "d", "e"]:
+            nutriscore_grade = nutri_norm.upper()
+            nutriscore_status = "official_published"
+        elif nutri_norm == "not-applicable" or "beauty" in source_lower:
+            nutriscore_grade = "Not applicable"
+            nutriscore_status = "not_applicable"
+
         raw_nutri_score = raw_product.get("nutriscore_score") if raw_product.get("nutriscore_score") is not None else (raw_product.get("nutriscore_data") or {}).get("score")
         try:
             nutriscore_score = int(raw_nutri_score) if raw_nutri_score is not None else None
@@ -273,6 +268,101 @@ class SustainabilityEngine:
             "vegan": vegan,
             "vegetarian": vegetarian,
             "nutriscore_grade": nutriscore_grade,
+            "nutriscore_status": nutriscore_status,
             "nutriscore_score": nutriscore_score,
             "nova_group": nova_group
+        }
+
+    @classmethod
+    def _evaluate_water_reference(cls, raw_product: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Matches strictly verified single-ingredient or primary-commodity staples against
+        published Water Footprint Network benchmarks (Mekonnen & Hoekstra, 2011/2012).
+        Never guesses or fabricates water numbers for multi-ingredient processed foods.
+        """
+        category = str(raw_product.get("category") or "").strip().lower()
+        ingredients = str(raw_product.get("ingredients_text") or "").strip().lower()
+        name = str(raw_product.get("product_name") or "").strip().lower()
+
+        if category == "whole wheat flours" and ingredients in ("whole wheat", "100% whole wheat", "whole wheat flour"):
+            return {
+                "value": "1,849 L/kg",
+                "numeric_value": 1849,
+                "unit": "L/kg",
+                "type": "CATEGORY_LCA_BASELINE",
+                "status": "category_baseline",
+                "provenance_label": "Global wheat-flour reference",
+                "methodology": "Global average for wheat flour, 1996–2005: green 1,292; blue 347; grey 210 L/kg. Not measured for this SKU or its factory.",
+                "confidence": "reference",
+                "source": "Mekonnen & Hoekstra (2011), Table 3",
+                "source_url": "https://www.waterfootprint.org/resources/Mekonnen-Hoekstra-2011-WaterFootprintCrops.pdf",
+                "reference_version": "1996–2005",
+                "components": {"green": 1292, "blue": 347, "grey": 210},
+            }
+
+        if ("rolled oats" in category or category == "oats") and (
+            "rolled oats" in ingredients or "100% oats" in ingredients or ingredients in ("oats", "wholegrain oats")
+        ):
+            return {
+                "value": "2,416 L/kg",
+                "numeric_value": 2416,
+                "unit": "L/kg",
+                "type": "CATEGORY_LCA_BASELINE",
+                "status": "category_baseline",
+                "provenance_label": "Global rolled-oats reference",
+                "methodology": "Global average for rolled or flaked oat grains, 1996–2005: green 1,998; blue 245; grey 173 L/kg. Not measured for this SKU or its factory.",
+                "confidence": "reference",
+                "source": "Mekonnen & Hoekstra (2011), Table 3",
+                "source_url": "https://www.waterfootprint.org/resources/Mekonnen-Hoekstra-2011-WaterFootprintCrops.pdf",
+                "reference_version": "1996–2005",
+                "components": {"green": 1998, "blue": 245, "grey": 173},
+            }
+
+        if (
+            ("pasteurised milk" in category or "whole pasteurised milks" in category or category == "milks")
+            and "milk" in ingredients
+            and not any(bad in (name + " " + ingredients) for bad in ("chocolate", "cocoa", "sugar", "almond", "soy", "oat"))
+        ):
+            return {
+                "value": "1,020 L/kg",
+                "numeric_value": 1020,
+                "unit": "L/kg",
+                "type": "CATEGORY_LCA_BASELINE",
+                "status": "category_baseline",
+                "provenance_label": "Global cow-milk reference",
+                "methodology": "Global average water footprint for cow milk, 1996–2005 (predominantly feed-crop green water). Category benchmark, not measured for this dairy plant or SKU.",
+                "confidence": "reference",
+                "source": "Mekonnen & Hoekstra (2012), Ecosystems",
+                "source_url": "https://www.waterfootprint.org/resources/Mekonnen-Hoekstra-2012-WaterFootprintFarmAnimalProducts.pdf",
+                "reference_version": "1996–2005",
+            }
+
+        if (
+            ("peanut butter" in category or "nut butters" in category or "beurres de fruits à coques" in category)
+            and any(p in ingredients for p in ("peanuts (100%)", "100% roasted peanuts", "roasted peanuts (100%)"))
+        ):
+            return {
+                "value": "3,974 L/kg",
+                "numeric_value": 3974,
+                "unit": "L/kg",
+                "type": "CATEGORY_LCA_BASELINE",
+                "status": "category_baseline",
+                "provenance_label": "Global shelled-groundnut reference",
+                "methodology": "Global average for shelled groundnuts (primary agricultural ingredient for 100% peanut butter), 1996–2005: green 3,526; blue 214; grey 234 L/kg. Excludes factory roasting/packaging water.",
+                "confidence": "reference",
+                "source": "Mekonnen & Hoekstra (2011), Table 3",
+                "source_url": "https://www.waterfootprint.org/resources/Mekonnen-Hoekstra-2011-WaterFootprintCrops.pdf",
+                "reference_version": "1996–2005",
+                "components": {"green": 3526, "blue": 214, "grey": 234},
+            }
+
+        return {
+            "value": "Product-specific water impact unavailable",
+            "unit": "",
+            "type": "UNAVAILABLE",
+            "status": "unavailable",
+            "provenance_label": "Unavailable",
+            "methodology": "No reviewed water-footprint measurement or exact single-commodity reference matched this product.",
+            "confidence": "unavailable",
+            "source": "Unavailable",
         }

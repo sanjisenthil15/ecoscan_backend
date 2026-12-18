@@ -48,8 +48,10 @@ def build_deterministic_insights(product_data: Dict[str, Any], sustainability_da
         env_text = f"Grade {eco_grade} indicates a relatively lower environmental impact compared to category benchmarks."
     elif eco_grade == "C":
         env_text = "Grade C indicates a moderate lifecycle environmental impact."
-    elif eco_grade in ["D", "E"]:
+    elif eco_grade in ["D", "E", "F"]:
         env_text = f"Grade {eco_grade} reflects a higher environmental footprint, primarily driven by agricultural ingredients and processing."
+    elif eco_grade == "NOT-APPLICABLE":
+        env_text = "Environmental Score is marked not applicable for this product category in Open Food Facts."
     else:
         env_text = "Environmental impact metrics are currently unpublished for this specific product in open databases."
 
@@ -68,10 +70,14 @@ def build_deterministic_insights(product_data: Dict[str, Any], sustainability_da
 
     # Nutrition & processing summary
     consumer_summary = []
-    if eco_grade:
+    if eco_grade and eco_grade != "NOT-APPLICABLE":
         consumer_summary.append(f"Environmental: {env_text}")
-    if nutri and nutri not in ["UNKNOWN", "NOT AVAILABLE"]:
+    elif eco_grade == "NOT-APPLICABLE":
+        consumer_summary.append(env_text)
+    if nutri and nutri not in ["UNKNOWN", "NOT AVAILABLE", "NOT APPLICABLE"]:
         consumer_summary.append(f"Nutrition: Nutri-Score {nutri}. Consider this within your overall dietary pattern.")
+    elif nutri == "NOT APPLICABLE":
+        consumer_summary.append("Nutrition: Nutri-Score is not applicable for this product category.")
     if nova:
         if nova == 4:
             consumer_summary.append("Processing: NOVA 4 (Ultra-processed formulation).")
@@ -89,7 +95,7 @@ def build_deterministic_insights(product_data: Dict[str, Any], sustainability_da
     # Tag
     if eco_grade in ["A", "B"]:
         tag = "Lower Environmental Impact"
-    elif eco_grade in ["D", "E"]:
+    elif eco_grade in ["D", "E", "F"]:
         tag = "Higher Environmental Impact"
     elif nova == 4:
         tag = "Ultra-Processed"

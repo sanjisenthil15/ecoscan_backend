@@ -1,5 +1,6 @@
 import httpx
 import os
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 load_dotenv()
 from typing import Optional, Dict, Any, List
@@ -22,6 +23,7 @@ class OpenFoodFactsService:
         "code",
         "product_name",
         "product_name_en",
+        "abbreviated_product_name",
         "generic_name",
         "generic_name_en",
         "brands",
@@ -55,6 +57,8 @@ class OpenFoodFactsService:
         "additives_tags",
         "ingredients_analysis_tags",
         "quantity",
+        "product_quantity",
+        "product_quantity_unit",
         "serving_size",
         "countries_tags",
     ]
@@ -71,7 +75,7 @@ class OpenFoodFactsService:
                             (cls.OBF_V2_URL, "Open Beauty Facts API")):
             try:
                 response = httpx.get(url.format(barcode=clean_code), params=params,
-                                     headers=headers, timeout=3.5, follow_redirects=True)
+                                     headers=headers, timeout=5.0, follow_redirects=True)
                 if response.status_code == 404:
                     continue
                 response.raise_for_status()
@@ -82,7 +86,7 @@ class OpenFoodFactsService:
                     unavailable = True
                     continue
                 product = data["product"]
-                returned_code = str(product.get("code") or data.get("code") or "")
+                returned_code = str(product.get("code") or data.get("code") or "").strip()
                 if returned_code != clean_code:
                     # Do not mix different SKUs.
                     unavailable = True
@@ -179,24 +183,55 @@ class OpenFoodFactsService:
         allergens = p.get("allergens") or ""
         allergens_tags = [t.replace("en:", "").replace("-", " ").title() for t in (p.get("allergens_tags") or [])]
         additives_tags = [t.replace("en:", "").upper() for t in (p.get("additives_tags") or [])]
-        quantity = p.get("quantity") or ""
+        quantity = str(p.get("quantity") or "").strip()
+        if not quantity and p.get("product_quantity"):
+            unit = str(p.get("product_quantity_unit") or "").strip()
+            quantity = f"{p['product_quantity']} {unit}".strip()
         serving_size = p.get("serving_size") or ""
+        variant = str(
+            p.get("abbreviated_product_name")
+            or p.get("generic_name_en")
+            or p.get("generic_name")
+            or ""
+        ).strip()
+        if variant.lower() == str(name).strip().lower():
+            variant = ""
+
+        eco_grade_norm = str(ecoscore_grade).strip().lower() if ecoscore_grade else ""
+        if eco_grade_norm in ["a", "b", "c", "d", "e", "f"]:
+            clean_eco_grade = eco_grade_norm
+        elif eco_grade_norm == "not-applicable":
+            clean_eco_grade = "not-applicable"
+        else:
+            clean_eco_grade = None
+
+        nutri_norm = str(nutriscore_grade).strip().lower() if nutriscore_grade else ""
+        if nutri_norm in ["a", "b", "c", "d", "e"]:
+            clean_nutri_grade = nutri_norm.upper()
+        elif nutri_norm == "not-applicable":
+            clean_nutri_grade = "not-applicable"
+        else:
+            clean_nutri_grade = None
+
+        registry_host = "world.openbeautyfacts.org" if "Beauty" in source_name else "world.openfoodfacts.org"
+        source_url = f"https://{registry_host}/product/{barcode}"
 
         return {
             "barcode": barcode,
             "product_name": str(name).strip(),
+            "variant": variant,
             "brand": str(brand).strip(),
             "category": str(category).strip(),
-            "quantity": str(quantity).strip(),
+            "quantity": quantity,
             "serving_size": str(serving_size).strip(),
             "image_url": str(image_url).strip(),
             "ingredients_text": str(ingredients_text).strip(),
             "ingredients": cleaned_ingredients,
             "packaging": str(packaging).strip(),
             "packagings": packagings_list,
-            "ecoscore_grade": str(ecoscore_grade).strip().lower() if ecoscore_grade and str(ecoscore_grade).strip().lower() in ["a", "b", "c", "d", "e"] else None,
+            "ecoscore_grade": clean_eco_grade,
             "ecoscore_score": int(ecoscore_score) if ecoscore_score is not None and str(ecoscore_score).isdigit() else None,
-            "nutriscore_grade": str(nutriscore_grade).upper() if nutriscore_grade and str(nutriscore_grade).strip().lower() in ["a", "b", "c", "d", "e"] else None,
+            "nutriscore_grade": clean_nutri_grade,
             "nutriscore_score": int(nutriscore_score) if nutriscore_score is not None and str(nutriscore_score).lstrip('-').isdigit() else None,
             "nova_group": int(nova_group) if nova_group is not None and str(nova_group).isdigit() else None,
             "countries": countries,
@@ -206,7 +241,9 @@ class OpenFoodFactsService:
             "allergens_tags": allergens_tags,
             "additives_tags": additives_tags,
             "ingredients_analysis_tags": ingredients_analysis_tags,
-            "source": source_name
+            "source": source_name,
+            "source_url": source_url,
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
         }
 
     @classmethod

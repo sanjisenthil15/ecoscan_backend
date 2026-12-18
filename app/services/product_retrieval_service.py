@@ -57,6 +57,8 @@ class ProductRetrievalService:
 
         # Known products take a local-only path. External enrichment is a separate job.
         local = data.get(clean_barcode)
+        if local and local.get("barcode") and str(local.get("barcode")).strip() != clean_barcode:
+            local = None
         cached, cached_at = ProductCache.get(clean_barcode)
         raw_product = dict(local or {})
         if cached and cached.get("barcode") == clean_barcode:
@@ -81,6 +83,9 @@ class ProductRetrievalService:
 
         # Build standardized Product record without inventing missing values
         clean_name = str(raw_product.get("product_name") or "").strip()
+        clean_variant = str(raw_product.get("variant") or raw_product.get("abbreviated_product_name") or raw_product.get("generic_name_en") or raw_product.get("generic_name") or "").strip()
+        if clean_variant.lower() == clean_name.lower():
+            clean_variant = ""
         clean_brand = str(raw_product.get("brand") or raw_product.get("brands") or "").strip()
         clean_category = str(raw_product.get("category") or raw_product.get("categories") or "").strip()
         clean_ingredients_text = str(raw_product.get("ingredients_text") or "").strip()
@@ -105,10 +110,13 @@ class ProductRetrievalService:
         additives_tags = raw_product.get("additives_tags") or []
 
         retrieved_at = datetime.now(timezone.utc).isoformat()
+        registry_retrieved_at = raw_product.get("retrieved_at")
+        source_url = str(raw_product.get("source_url") or "").strip()
 
         product_payload = {
             "barcode": clean_barcode,
             "product_name": clean_name if clean_name else "Not available",
+            "variant": clean_variant,
             "brand": clean_brand if clean_brand else "Not available",
             "category": clean_category if clean_category else "Not available",
             "quantity": str(raw_product.get("quantity") or "").strip(),
@@ -151,14 +159,17 @@ class ProductRetrievalService:
             
             # Nutrition profile
             "nutriscore_grade": sustainability.get("nutriscore_grade") or "Not available",
+            "nutriscore_status": sustainability.get("nutriscore_status", "unavailable"),
             "nutriscore_score": sustainability.get("nutriscore_score"),
             "nova_group": sustainability.get("nova_group"),
             "nutriments": nutriments_clean,
             
             # Metadata & Provenance
             "source": source_name,
+            "source_url": source_url,
             "countries": raw_product.get("countries", []),
             "retrieved_at": retrieved_at,
+            "registry_retrieved_at": registry_retrieved_at,
             "registry_cached_at": datetime.fromtimestamp(cached_at, timezone.utc).isoformat() if cached_at else None,
         }
 
@@ -176,6 +187,7 @@ class ProductRetrievalService:
 
         nutrition_section = {
             "nutriscore_grade": sustainability.get("nutriscore_grade"),
+            "nutriscore_status": sustainability.get("nutriscore_status", "unavailable"),
             "nutriscore_score": sustainability.get("nutriscore_score"),
             "nova_group": sustainability.get("nova_group"),
             "nutriments": nutriments_clean,
