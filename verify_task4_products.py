@@ -62,12 +62,14 @@ def verify_all():
         carbon = product.get("carbon_footprint")
         carbon_status = product.get("carbon_footprint_status")
         assert carbon, f"Carbon field missing for {barcode}"
-        assert carbon_status in ["official_calculated", "category_lca", "unavailable"], f"Invalid carbon status: {carbon_status}"
+        assert carbon_status in ["official_calculated", "category_lca", "category_baseline", "unavailable"], f"Invalid carbon status: {carbon_status}"
 
         # Water status (strictly truthful, no fake baselines)
         water = product.get("water_usage")
         water_status = product.get("water_usage_status")
-        assert "Product-specific water impact unavailable" in water or water_status == "unavailable", f"Fake water detected: {water}"
+        assert water_status in ("unavailable", "category_baseline"), f"Unexpected water provenance: {water_status}"
+        if water_status == "category_baseline":
+            assert barcode == "8901725121181" and "1,849 L/kg" in water
 
         # Packaging
         packaging_text = product.get("packaging")

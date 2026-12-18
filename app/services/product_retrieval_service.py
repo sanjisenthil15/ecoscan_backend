@@ -1,13 +1,29 @@
 import json
 import os
+import math
+import re
+from app.services.product_cache import ProductCache
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 from app.services.open_food_facts_service import OpenFoodFactsService, ExternalAPITimeoutException
 from app.services.sustainability_engine import SustainabilityEngine
 
+BARCODE_PATTERN = re.compile(r"^\d{8,14}$")
+
+
 class ProductRetrievalService:
     _cached_products: Optional[Dict[str, Any]] = None
     _data_dir: str = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
+
+    @staticmethod
+    def is_valid_barcode(barcode: str) -> bool:
+        clean_barcode = str(barcode or "").strip()
+        return bool(BARCODE_PATTERN.fullmatch(clean_barcode))
+
+    @staticmethod
+    def is_placeholder_barcode(barcode: str) -> bool:
+        clean_barcode = str(barcode or "").strip()
+        return bool(clean_barcode) and set(clean_barcode) == {"0"}
 
     @classmethod
     def _load_all_datasets(cls) -> Dict[str, Any]:
@@ -34,67 +50,31 @@ class ProductRetrievalService:
 
     @classmethod
     def get_product(cls, barcode: str) -> Optional[Dict[str, Any]]:
-        clean_barcode = str(barcode).strip()
+        clean_barcode = str(barcode or "").strip()
+        if not cls.is_valid_barcode(clean_barcode) or cls.is_placeholder_barcode(clean_barcode):
+            return None
         data = cls._load_all_datasets()
 
-        raw_product = None
-        source_name = "Local Verified Database"
-
-        # Tier 1: Check Local Verified Cache
-        if clean_barcode in data:
-            local_product = data[clean_barcode]
-            source_name = local_product.get("source", "Local Verified Indian Product")
-            raw_product = dict(local_product)
-            print(f"[BACKEND] Found barcode '{clean_barcode}' in {source_name}.")
-
-            # If local record lacks Agribalyse LCA data, score, nutriments, or ingredients, query live Open Food Facts v3 for the exact same barcode
-            if not local_product.get("ecoscore_data") or local_product.get("ecoscore_score") is None or not local_product.get("nutriments") or not local_product.get("ingredients"):
-                try:
-                    external_product = OpenFoodFactsService.fetch_by_barcode(clean_barcode)
-                    if external_product and external_product.get("barcode") == clean_barcode:
-                        if external_product.get("ecoscore_data"):
-                            raw_product["ecoscore_data"] = external_product["ecoscore_data"]
-                        if external_product.get("ecoscore_score") is not None:
-                            raw_product["ecoscore_score"] = external_product["ecoscore_score"]
-                        if external_product.get("ecoscore_grade"):
-                            raw_product["ecoscore_grade"] = external_product["ecoscore_grade"]
-                        if external_product.get("packaging") and not raw_product.get("packaging"):
-                            raw_product["packaging"] = external_product["packaging"]
-                        if external_product.get("packagings") and not raw_product.get("packagings"):
-                            raw_product["packagings"] = external_product["packagings"]
-                        if external_product.get("nutriments") and not raw_product.get("nutriments"):
-                            raw_product["nutriments"] = external_product["nutriments"]
-                        if external_product.get("ingredients") and not raw_product.get("ingredients"):
-                            raw_product["ingredients"] = external_product["ingredients"]
-                        if external_product.get("nova_group") is not None and raw_product.get("nova_group") is None:
-                            raw_product["nova_group"] = external_product["nova_group"]
-                        if external_product.get("nutriscore_grade") and not raw_product.get("nutriscore_grade"):
-                            raw_product["nutriscore_grade"] = external_product["nutriscore_grade"]
-                        if external_product.get("nutriscore_score") is not None and raw_product.get("nutriscore_score") is None:
-                            raw_product["nutriscore_score"] = external_product["nutriscore_score"]
-                        if external_product.get("allergens") and not raw_product.get("allergens"):
-                            raw_product["allergens"] = external_product["allergens"]
-                        if external_product.get("allergens_tags") and not raw_product.get("allergens_tags"):
-                            raw_product["allergens_tags"] = external_product["allergens_tags"]
-                        if external_product.get("additives_tags") and not raw_product.get("additives_tags"):
-                            raw_product["additives_tags"] = external_product["additives_tags"]
-                        if external_product.get("ingredients_analysis_tags") and not raw_product.get("ingredients_analysis_tags"):
-                            raw_product["ingredients_analysis_tags"] = external_product["ingredients_analysis_tags"]
-                except Exception as e:
-                    print(f"[BACKEND] Live enrichment skipped for {clean_barcode}: {e}")
-        else:
-            # Tier 2: Search Live External Sources (Open Food Facts / Open Beauty Facts)
-            print(f"[BACKEND] Barcode '{clean_barcode}' not in local database. Querying Open Food Facts API...")
-            try:
-                external_product = OpenFoodFactsService.fetch_by_barcode(clean_barcode)
-                if external_product:
-                    raw_product = external_product
-                    source_name = external_product.get("source", "Open Food Facts API")
-                    cls._cached_products[clean_barcode] = raw_product
-            except ExternalAPITimeoutException:
-                raise
-            except Exception as e:
-                print(f"[BACKEND ERROR] External lookup failed for {clean_barcode}: {e}")
+        # Known products take a local-only path. External enrichment is a separate job.
+        local = data.get(clean_barcode)
+        cached, cached_at = ProductCache.get(clean_barcode)
+        raw_product = dict(local or {})
+        if cached and cached.get("barcode") == clean_barcode:
+            # A newer exact-barcode registry snapshot can fill missing fields.
+            # Keep score, grade and LCA payload from the same snapshot.
+            for group in [("ecoscore_grade", "ecoscore_score", "ecoscore_data"), ("nutriscore_grade", "nutriscore_score")]:
+                if any(cached.get(k) is not None and cached.get(k) != {} for k in group):
+                    for k in group:
+                        raw_product[k] = cached.get(k)
+            for key, value in cached.items():
+                if value is not None and value != "" and value != [] and value != {}:
+                    raw_product[key] = value
+        if not raw_product:
+            raw_product = OpenFoodFactsService.fetch_by_barcode(clean_barcode)
+            if raw_product:
+                ProductCache.put(clean_barcode, raw_product)
+                cached_at = datetime.now(timezone.utc).timestamp()
+        source_name = (raw_product or {}).get("source", "Local product catalogue")
 
         if not raw_product:
             return None
@@ -155,13 +135,13 @@ class ProductRetrievalService:
             "carbon_footprint": carb_metric.get("value", "Not available"),
             "carbon_footprint_status": carb_metric.get("status", "unavailable"),
             "carbon_footprint_label": carb_metric.get("provenance_label", "Unavailable"),
-            "carbon_footprint_explanation": carb_metric.get("methodology", "Carbon footprint unavailable."),
+            "carbon_footprint_explanation": carb_metric.get("methodology", "Carbon footprint unavailable.") + (" Source: " + carb_metric["source_url"] if carb_metric.get("source_url") else ""),
             
             # Water Impact
             "water_usage": water_metric.get("value", "Product-specific water impact unavailable"),
             "water_usage_status": water_metric.get("status", "unavailable"),
             "water_usage_label": water_metric.get("provenance_label", "Unavailable"),
-            "water_usage_explanation": water_metric.get("methodology", "Water impact unavailable."),
+            "water_usage_explanation": water_metric.get("methodology", "Water impact unavailable.") + (" Source: " + water_metric["source_url"] if water_metric.get("source_url") else ""),
             
             # Packaging Recyclability
             "packaging_recyclability": pack_metric.get("value", "Not available"),
@@ -179,6 +159,7 @@ class ProductRetrievalService:
             "source": source_name,
             "countries": raw_product.get("countries", []),
             "retrieved_at": retrieved_at,
+            "registry_cached_at": datetime.fromtimestamp(cached_at, timezone.utc).isoformat() if cached_at else None,
         }
 
         # Sections for clean structured contract
@@ -244,16 +225,16 @@ class ProductRetrievalService:
     def _format_nutriments(cls, nutriments: Dict[str, Any]) -> Dict[str, Any]:
         """Extracts and formats key nutrients cleanly per 100g and per serving."""
         keys = [
-            ("energy_kcal", ["energy-kcal_100g", "energy-kcal", "energy_100g"], "kcal"),
-            ("energy_kj", ["energy-kj_100g", "energy-kj"], "kJ"),
-            ("fat", ["fat_100g", "fat"], "g"),
-            ("saturated_fat", ["saturated-fat_100g", "saturated-fat"], "g"),
-            ("carbohydrates", ["carbohydrates_100g", "carbohydrates"], "g"),
-            ("sugars", ["sugars_100g", "sugars"], "g"),
-            ("fiber", ["fiber_100g", "fiber"], "g"),
-            ("proteins", ["proteins_100g", "proteins"], "g"),
-            ("salt", ["salt_100g", "salt"], "g"),
-            ("sodium", ["sodium_100g", "sodium"], "g"),
+            ("energy_kcal", ["energy-kcal_100g"], "kcal"),
+            ("energy_kj", ["energy-kj_100g", "energy_100g"], "kJ"),
+            ("fat", ["fat_100g"], "g"),
+            ("saturated_fat", ["saturated-fat_100g"], "g"),
+            ("carbohydrates", ["carbohydrates_100g"], "g"),
+            ("sugars", ["sugars_100g"], "g"),
+            ("fiber", ["fiber_100g"], "g"),
+            ("proteins", ["proteins_100g"], "g"),
+            ("salt", ["salt_100g"], "g"),
+            ("sodium", ["sodium_100g"], "g"),
         ]
 
         formatted = {}
@@ -262,8 +243,10 @@ class ProductRetrievalService:
             for cand in candidates:
                 if cand in nutriments and nutriments[cand] is not None:
                     try:
-                        val = round(float(nutriments[cand]), 2)
-                        break
+                        candidate = float(nutriments[cand])
+                        if math.isfinite(candidate) and candidate >= 0:
+                            val = round(candidate, 3)
+                            break
                     except (ValueError, TypeError):
                         pass
             
@@ -271,7 +254,9 @@ class ProductRetrievalService:
             serving_val = None
             if serving_cand in nutriments and nutriments[serving_cand] is not None:
                 try:
-                    serving_val = round(float(nutriments[serving_cand]), 2)
+                    candidate = float(nutriments[serving_cand])
+                    if math.isfinite(candidate) and candidate >= 0:
+                        serving_val = round(candidate, 3)
                 except (ValueError, TypeError):
                     pass
 
@@ -281,6 +266,15 @@ class ProductRetrievalService:
                 "unit": unit
             }
         return formatted
+
+    @classmethod
+    def refresh_product(cls, barcode: str):
+        """Explicit enrichment path for scheduled or operator-initiated jobs."""
+        product = OpenFoodFactsService.fetch_by_barcode(barcode)
+        if product is not None and product.get("barcode") == barcode:
+            ProductCache.put(barcode, product)
+            return True
+        return False
 
     @classmethod
     def get_featured_products(cls, limit: int = 10) -> List[Dict[str, Any]]:

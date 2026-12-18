@@ -17,7 +17,7 @@ def test_maggi_product():
     assert data["success"] is True
     p = data["product"]
     assert "Maggi" in p["product_name"] or "Maggi" in p["brand"]
-    assert p["carbon_footprint_status"] in ["official_calculated", "category_lca"]
+    assert p["carbon_footprint_status"] in ["official_calculated", "category_lca", "category_baseline"]
     assert "Product-specific water impact unavailable" in p["water_usage"] or p["water_usage_status"] == "unavailable"
     assert p["eco_score"] is not None or p["eco_score_grade"] is not None
     assert p["ingredients_text"] != "Not available"

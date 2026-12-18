@@ -1,7 +1,8 @@
 services:
   - type: web
     name: ecoscan-backend
-    env: python
+    runtime: python
+    region: singapore
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
@@ -10,3 +11,7 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.0
+      - key: ECOSCAN_CACHE_PATH
+        value: cache/products.sqlite3
+      - key: ECOSCAN_USER_AGENT
+        value: EcoScanAR-App/1.1 (https://github.com/sanjisenthil15/ecoscan_backend)

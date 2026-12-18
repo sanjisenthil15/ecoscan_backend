@@ -1,8 +1,11 @@
 import os
 import json
 from typing import Dict, Any
-from google import genai
-from google.genai import types
+try:
+    from google import genai
+    from google.genai import types
+except ImportError:
+    genai = types = None
 from pydantic import BaseModel
 
 from dotenv import load_dotenv
@@ -21,7 +24,7 @@ def _get_genai_client():
     if _client_instance is not None:
         return _client_instance
     api_key = os.getenv("GEMINI_API_KEY")
-    if api_key and api_key.strip():
+    if genai is not None and api_key and api_key.strip():
         try:
             _client_instance = genai.Client(api_key=api_key.strip())
             return _client_instance
@@ -51,13 +54,13 @@ def build_deterministic_insights(product_data: Dict[str, Any], sustainability_da
         env_text = "Environmental impact metrics are currently unpublished for this specific product in open databases."
 
     if carbon_val != "Not available" and "kg CO2e" in carbon_val:
-        env_text += f" Official life-cycle carbon footprint is estimated at {carbon_val}."
+        env_text += f" The generic lifecycle reference is {carbon_val}."
 
     # Practical eco tip
     if "pouch" in pack_mat.lower() or "plastic" in pack_mat.lower():
-        eco_tip = "Dispose flexible packaging cleanly in municipal dry recyclable waste bins."
+        eco_tip = "Check local collection rules for this exact packaging material."
     elif "glass" in pack_mat.lower():
-        eco_tip = "Glass containers can be rinsed and reused endlessly or recycled locally."
+        eco_tip = "Reuse intact glass containers where suitable, or check local recycling availability."
     elif "paper" in pack_mat.lower() or "carton" in pack_mat.lower():
         eco_tip = "Flatten clean paper/cardboard packaging before placing in paper recycling."
     else:

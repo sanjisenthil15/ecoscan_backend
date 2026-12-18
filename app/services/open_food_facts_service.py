@@ -1,4 +1,7 @@
-import requests
+import httpx
+import os
+from dotenv import load_dotenv
+load_dotenv()
 from typing import Optional, Dict, Any, List
 
 class ExternalAPITimeoutException(Exception):
@@ -13,9 +16,10 @@ class OpenFoodFactsService:
     OFF_V2_URL = "https://world.openfoodfacts.org/api/v2/product/{barcode}.json"
     OBF_V3_URL = "https://world.openbeautyfacts.org/api/v3/product/{barcode}.json"
     OBF_V2_URL = "https://world.openbeautyfacts.org/api/v2/product/{barcode}.json"
-    USER_AGENT = "EcoScanAR-App/1.0 (https://github.com/ecoscan-ar; support@ecoscan.app)"
+    USER_AGENT = os.getenv("ECOSCAN_USER_AGENT", "EcoScanAR-App/1.1 (student project; configure contact before live refresh)")
 
     REQUESTED_FIELDS = [
+        "code",
         "product_name",
         "product_name_en",
         "generic_name",
@@ -43,6 +47,7 @@ class OpenFoodFactsService:
         "nutriscore_score",
         "nutriscore_data",
         "nutrition_grade_fr",
+        "nutrition_grades",
         "nova_group",
         "nutriments",
         "allergens",
@@ -60,54 +65,36 @@ class OpenFoodFactsService:
         clean_code = str(barcode).strip()
         headers = {"User-Agent": cls.USER_AGENT}
         params = {"fields": cls.REQUESTED_FIELDS_STR}
-        off_timeout = False
-        obf_timeout = False
-
-        # 1. Query Open Food Facts API v3
-        try:
-            url_v3 = cls.OFF_V3_URL.format(barcode=clean_code)
-            resp = requests.get(url_v3, params=params, headers=headers, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                if (data.get("status") == 1 or data.get("status") == "success" or data.get("result", {}).get("id") == "product_found") and "product" in data:
-                    return cls._normalize_product(data["product"], clean_code, "Open Food Facts API")
-        except requests.exceptions.Timeout as e:
-            print(f"[OFF v3 TIMEOUT] Open Food Facts v3 timed out for {clean_code}: {e}")
-            off_timeout = True
-        except Exception as e:
-            print(f"[OFF v3 ERROR] Failed querying Open Food Facts v3: {e}")
-
-        # Fallback to Open Food Facts API v2
-        try:
-            url_v2 = cls.OFF_V2_URL.format(barcode=clean_code)
-            resp = requests.get(url_v2, params=params, headers=headers, timeout=8)
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("status") == 1 and "product" in data:
-                    return cls._normalize_product(data["product"], clean_code, "Open Food Facts API")
-        except requests.exceptions.Timeout as e:
-            print(f"[OFF v2 TIMEOUT] Open Food Facts v2 timed out for {clean_code}: {e}")
-            off_timeout = True
-        except Exception as e:
-            print(f"[OFF v2 ERROR] Failed querying Open Food Facts v2: {e}")
-
-        # 2. Query Open Beauty Facts for cosmetics/hygiene products
-        try:
-            url_obf = cls.OBF_V3_URL.format(barcode=clean_code)
-            resp = requests.get(url_obf, params=params, headers=headers, timeout=8)
-            if resp.status_code == 200:
-                data = resp.json()
-                if (data.get("status") == 1 or data.get("status") == "success" or data.get("result", {}).get("id") == "product_found") and "product" in data:
-                    return cls._normalize_product(data["product"], clean_code, "Open Beauty Facts API")
-        except requests.exceptions.Timeout as e:
-            print(f"[OBF TIMEOUT] Open Beauty Facts timed out for barcode {clean_code}: {e}")
-            obf_timeout = True
-        except Exception as e:
-            print(f"[OBF ERROR] Failed querying Open Beauty Facts: {e}")
-
-        if off_timeout and obf_timeout:
-            raise ExternalAPITimeoutException(f"External product registry request timed out for barcode '{clean_code}'.")
-
+        # One request per registry, bounded timeout; no repeated version fallbacks.
+        unavailable = False
+        for url, source in ((cls.OFF_V2_URL, "Open Food Facts API"),
+                            (cls.OBF_V2_URL, "Open Beauty Facts API")):
+            try:
+                response = httpx.get(url.format(barcode=clean_code), params=params,
+                                     headers=headers, timeout=3.5, follow_redirects=True)
+                if response.status_code == 404:
+                    continue
+                response.raise_for_status()
+                data = response.json()
+                if data.get("status") == 0:
+                    continue
+                if data.get("status") != 1 or not isinstance(data.get("product"), dict):
+                    unavailable = True
+                    continue
+                product = data["product"]
+                returned_code = str(product.get("code") or data.get("code") or "")
+                if returned_code != clean_code:
+                    # Do not mix different SKUs.
+                    unavailable = True
+                    continue
+                result = cls._normalize_product(product, clean_code, source)
+                if result.get("product_name"):
+                    return result
+                unavailable = True
+            except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+                unavailable = True
+        if unavailable:
+            raise ExternalAPITimeoutException("At least one registry could not be queried reliably.")
         return None
 
     @classmethod
@@ -179,23 +166,19 @@ class OpenFoodFactsService:
             or p.get("eco_score_grade")
             or ecoscore_data.get("grade")
         )
-        ecoscore_score = (
-            p.get("environmental_score_score")
-            or p.get("ecoscore_score")
-            or p.get("eco_score_numeric")
-            or ecoscore_data.get("score")
-        )
+        ecoscore_score = next((v for v in (p.get("environmental_score_score"), p.get("ecoscore_score"),
+            p.get("eco_score_numeric"), ecoscore_data.get("score")) if v is not None), None)
 
-        nutriscore_grade = p.get("nutriscore_grade") or p.get("nutrition_grade_fr")
+        nutriscore_grade = p.get("nutriscore_grade") or p.get("nutrition_grades") or p.get("nutrition_grade_fr")
         nutriscore_data = p.get("nutriscore_data") or {}
-        nutriscore_score = p.get("nutriscore_score") or nutriscore_data.get("score")
+        nutriscore_score = p.get("nutriscore_score") if p.get("nutriscore_score") is not None else nutriscore_data.get("score")
         nova_group = p.get("nova_group")
         countries = p.get("countries_tags", [])
         nutriments = p.get("nutriments", {})
         ingredients_analysis_tags = p.get("ingredients_analysis_tags", [])
         allergens = p.get("allergens") or ""
-        allergens_tags = [t.replace("en:", "").replace("-", " ").title() for t in p.get("allergens_tags", [])]
-        additives_tags = [t.replace("en:", "").upper() for t in p.get("additives_tags", [])]
+        allergens_tags = [t.replace("en:", "").replace("-", " ").title() for t in (p.get("allergens_tags") or [])]
+        additives_tags = [t.replace("en:", "").upper() for t in (p.get("additives_tags") or [])]
         quantity = p.get("quantity") or ""
         serving_size = p.get("serving_size") or ""
 
