@@ -10,6 +10,7 @@ from app.services.sustainability_engine import SustainabilityEngine
 from app.services.open_food_facts_service import OpenFoodFactsService, ExternalAPITimeoutException
 from app.services.product_retrieval_service import ProductRetrievalService
 from app.services.product_cache import ProductCache
+from app.services.data_validator import ProductDataValidator
 
 
 class TestImprovement(unittest.TestCase):
@@ -233,6 +234,96 @@ class TestImprovement(unittest.TestCase):
         grade_f = SustainabilityEngine.evaluate({"ecoscore_grade": "f", "ecoscore_score": 12})
         self.assertEqual(grade_f["eco_score_grade"], "f")
         self.assertEqual(grade_f["eco_score_numeric"], 12)
+
+    def test_tata_salt_flags_implausible_salt_sodium_and_estimates(self):
+        resp = self.client.get("/product/8904043901015")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        p = body["product"]
+
+        self.assertEqual(p["category_bucket"], "table_salt")
+        self.assertEqual(p["data_quality_status"], "needs_verification")
+        self.assertGreaterEqual(len(p["data_quality_warnings"]), 3)
+
+        # Implausible 0 g salt/sodium withheld while raw source values are preserved
+        self.assertEqual(p["nutriments"]["salt"]["status"], "needs_verification")
+        self.assertIsNone(p["nutriments"]["salt"]["per_100g"])
+        self.assertEqual(p["nutriments"]["salt"]["raw_per_100g"], 0.0)
+        self.assertEqual(p["nutriments"]["sodium"]["status"], "needs_verification")
+        self.assertIsNone(p["nutriments"]["sodium"]["per_100g"])
+
+        # Legitimate zeros (0 kcal, 0 fat, 0 carbs) remain valid on pure salt
+        self.assertEqual(p["nutriments"]["energy_kcal"]["status"], "valid")
+        self.assertEqual(p["nutriments"]["energy_kcal"]["per_100g"], 0.0)
+
+        # Nutri-Score remains legitimately Not applicable
+        self.assertEqual(p["nutriscore_status"], "not_applicable")
+        self.assertEqual(p["nutriscore_grade"], "Not applicable")
+
+        # Implausible OFF percent_estimate (68.4%, 21.1%, 10.6%) must not be shown
+        for ing in p["ingredients"]:
+            self.assertEqual(ing["validation_status"], "needs_verification")
+            self.assertIsNone(ing["percent"])
+            self.assertIsNone(ing["declared_percent"])
+            self.assertIsNone(ing["estimated_percent"])
+
+    def test_maggi_outlier_salt_and_percent_basis_separation(self):
+        # 8901058022193 has salt_100g=2500 / sodium_100g=1000 in OFF
+        maggi_outlier = self.client.get("/product/8901058022193").json()["product"]
+        self.assertEqual(maggi_outlier["data_quality_status"], "needs_verification")
+        self.assertEqual(maggi_outlier["nutriments"]["salt"]["status"], "needs_verification")
+        self.assertIsNone(maggi_outlier["nutriments"]["salt"]["per_100g"])
+        self.assertEqual(maggi_outlier["nutriments"]["salt"]["raw_per_100g"], 2500.0)
+
+        # 8901058851298 must never promote percent_estimate into declared percent
+        maggi_70 = self.client.get("/product/8901058851298").json()["product"]
+        first_ing = maggi_70["ingredients"][0]
+        self.assertIsNone(first_ing["percent"])
+        self.assertIsNone(first_ing["declared_percent"])
+        self.assertEqual(first_ing["percent_basis"], "registry_estimate")
+
+        # OpenFoodFactsService._clean_ingredients_list strictly separates declared vs estimated
+        cleaned = OpenFoodFactsService._clean_ingredients_list([
+            {"text": "Wheat Flour", "percent": 68, "percent_estimate": 67.5},
+            {"text": "Sugar", "percent_estimate": 16.26},
+        ])
+        self.assertEqual(cleaned[0]["declared_percent"], 68.0)
+        self.assertEqual(cleaned[0]["percent"], 68.0)
+        self.assertEqual(cleaned[0]["percent_basis"], "declared")
+        self.assertIsNone(cleaned[1]["declared_percent"])
+        self.assertIsNone(cleaned[1]["percent"])
+        self.assertEqual(cleaned[1]["estimated_percent"], 16.26)
+        self.assertEqual(cleaned[1]["percent_basis"], "registry_estimate")
+
+    def test_category_plausibility_across_condiments_cereals_water_and_biscuits(self):
+        # Kissan ketchup: saturated_fat (1.0) > fat (0.1) is flagged
+        kissan = self.client.get("/product/8901030699085").json()["product"]
+        self.assertEqual(kissan["nutriments"]["saturated_fat"]["status"], "needs_verification")
+        self.assertIsNone(kissan["nutriments"]["saturated_fat"]["per_100g"])
+
+        # Saffola Oats: >100% estimate (111.23%) is withheld
+        oats = self.client.get("/product/8901088213608").json()["product"]
+        self.assertIsNone(oats["ingredients"][0]["estimated_percent"])
+        self.assertEqual(oats["ingredients"][0]["validation_status"], "needs_verification")
+
+        # Kinley Water: 16.7% mineral estimates withheld, 0 kcal stays valid
+        kinley = self.client.get("/product/8901764082405").json()["product"]
+        self.assertEqual(kinley["nutriments"]["energy_kcal"]["status"], "valid")
+        self.assertEqual(kinley["nutriments"]["energy_kcal"]["per_100g"], 0.0)
+        sodium_ing = [i for i in kinley["ingredients"] if "Sodium" in i["text"]][0]
+        self.assertEqual(sodium_ing["validation_status"], "needs_verification")
+        self.assertIsNone(sodium_ing["estimated_percent"])
+
+        # Generalized validator flags all-zero biscuit nutrition & salt-in-ingredients with 0g salt
+        zero_biscuit = ProductRetrievalService._format_nutriments({
+            "energy-kcal_100g": 0, "fat_100g": 0, "carbohydrates_100g": 0, "proteins_100g": 0, "salt_100g": 0
+        })
+        val_biscuit, warn_biscuit = ProductDataValidator.validate_nutriments(
+            zero_biscuit, {}, {"category": "Biscuits", "ingredients_text": "Wheat flour, sugar, salt"}
+        )
+        self.assertEqual(val_biscuit["energy_kcal"]["status"], "needs_verification")
+        self.assertEqual(val_biscuit["salt"]["status"], "needs_verification")
+        self.assertTrue(len(warn_biscuit) >= 1)
 
 
 if __name__ == "__main__":

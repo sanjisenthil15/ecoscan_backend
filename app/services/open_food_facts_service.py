@@ -248,7 +248,11 @@ class OpenFoodFactsService:
 
     @classmethod
     def _clean_ingredients_list(cls, ingredients_raw: Any) -> List[Dict[str, Any]]:
-        """Recursively parses and normalizes the ingredient tree with nested sub-ingredients."""
+        """
+        Recursively parses and normalizes the ingredient tree while strictly
+        separating manufacturer-declared `percent` from Open Food Facts
+        automated `percent_estimate` values.
+        """
         if not isinstance(ingredients_raw, list):
             return []
 
@@ -261,19 +265,41 @@ class OpenFoodFactsService:
                 continue
 
             sub_items = cls._clean_ingredients_list(item.get("ingredients"))
-            
-            percent = item.get("percent_estimate") or item.get("percent")
+
+            declared_val = cls._round_percent(item.get("percent"))
+            estimated_val = cls._round_percent(item.get("percent_estimate"))
+            basis = (
+                "declared"
+                if declared_val is not None
+                else ("registry_estimate" if estimated_val is not None else "unspecified")
+            )
+
             try:
-                percent_val = round(float(percent), 1) if percent is not None else None
+                qty_g = float(item["quantity_g"]) if item.get("quantity_g") is not None else None
             except (ValueError, TypeError):
-                percent_val = None
+                qty_g = None
 
             results.append({
-                "text": text.strip(),
-                "percent": percent_val,
+                "text": str(text).strip(),
+                # Never promote percent_estimate into declared percent.
+                "percent": declared_val,
+                "declared_percent": declared_val,
+                "estimated_percent": estimated_val,
+                "percent_basis": basis,
+                "quantity": str(item.get("quantity") or "").strip(),
+                "quantity_g": qty_g,
                 "vegan": item.get("vegan"),
                 "vegetarian": item.get("vegetarian"),
                 "from_palm_oil": item.get("from_palm_oil") == "yes",
-                "sub_ingredients": sub_items
+                "sub_ingredients": sub_items,
             })
         return results
+
+    @staticmethod
+    def _round_percent(raw: Any) -> Optional[float]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            return round(float(raw), 2)
+        except (ValueError, TypeError):
+            return None

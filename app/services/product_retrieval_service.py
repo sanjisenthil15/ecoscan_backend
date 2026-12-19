@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 from app.services.open_food_facts_service import OpenFoodFactsService, ExternalAPITimeoutException
 from app.services.sustainability_engine import SustainabilityEngine
+from app.services.data_validator import ProductDataValidator
 
 BARCODE_PATTERN = re.compile(r"^\d{8,14}$")
 
@@ -99,12 +100,41 @@ class ProductRetrievalService:
         water_metric = sustainability.get("water_usage", {})
         pack_metric = sustainability.get("packaging_recyclability", {})
 
-        # Extract structured nutrition facts
+        # Extract structured nutrition facts & run category-aware plausibility validation
+        category_bucket = ProductDataValidator.classify_category(raw_product)
         raw_nutriments = raw_product.get("nutriments") or {}
-        nutriments_clean = cls._format_nutriments(raw_nutriments)
+        nutriments_formatted = cls._format_nutriments(raw_nutriments)
+        nutriments_clean, nutriment_warnings = ProductDataValidator.validate_nutriments(
+            nutriments_formatted,
+            raw_nutriments,
+            raw_product,
+            category_bucket=category_bucket,
+        )
 
-        # Extract structured ingredients hierarchy
-        ingredients_list = raw_product.get("ingredients") or []
+        # Extract structured ingredients hierarchy & validate percentages/additives
+        raw_ingredients_list = raw_product.get("ingredients") or []
+        ingredients_list, ingredient_warnings = ProductDataValidator.validate_ingredients(
+            raw_ingredients_list,
+            raw_product,
+            category_bucket=category_bucket,
+        )
+
+        all_warnings = []
+        for w in nutriment_warnings + ingredient_warnings:
+            if w not in all_warnings:
+                all_warnings.append(w)
+
+        has_verification_flags = any(
+            n.get("status") == "needs_verification" for n in nutriments_clean.values()
+        ) or cls._has_ingredient_status(ingredients_list, "needs_verification")
+        has_estimated_ingredients = cls._has_ingredient_status(ingredients_list, "estimated")
+        if has_verification_flags or nutriment_warnings:
+            data_quality_status = "needs_verification"
+        elif has_estimated_ingredients:
+            data_quality_status = "estimated_present"
+        else:
+            data_quality_status = "verified"
+
         allergens_text = str(raw_product.get("allergens") or "").strip()
         allergens_tags = raw_product.get("allergens_tags") or []
         additives_tags = raw_product.get("additives_tags") or []
@@ -119,6 +149,7 @@ class ProductRetrievalService:
             "variant": clean_variant,
             "brand": clean_brand if clean_brand else "Not available",
             "category": clean_category if clean_category else "Not available",
+            "category_bucket": category_bucket,
             "quantity": str(raw_product.get("quantity") or "").strip(),
             "serving_size": str(raw_product.get("serving_size") or "").strip(),
             "image_url": str(raw_product.get("image_url") or "").strip(),
@@ -164,6 +195,10 @@ class ProductRetrievalService:
             "nova_group": sustainability.get("nova_group"),
             "nutriments": nutriments_clean,
             
+            # Data Quality & Traceability
+            "data_quality_status": data_quality_status,
+            "data_quality_warnings": all_warnings,
+            
             # Metadata & Provenance
             "source": source_name,
             "source_url": source_url,
@@ -191,6 +226,7 @@ class ProductRetrievalService:
             "nutriscore_score": sustainability.get("nutriscore_score"),
             "nova_group": sustainability.get("nova_group"),
             "nutriments": nutriments_clean,
+            "validation_warnings": nutriment_warnings,
         }
 
         ingredients_section = {
@@ -202,6 +238,7 @@ class ProductRetrievalService:
             "palm_oil_free": sustainability.get("palm_oil_free"),
             "vegan": sustainability.get("vegan"),
             "vegetarian": sustainability.get("vegetarian"),
+            "validation_warnings": ingredient_warnings,
         }
 
         packaging_section = {
@@ -217,7 +254,10 @@ class ProductRetrievalService:
             "carbon": carb_metric.get("provenance_label"),
             "water": water_metric.get("provenance_label"),
             "packaging": pack_metric.get("provenance_label"),
+            "data_quality_status": data_quality_status,
+            "data_quality_warnings": all_warnings,
             "source": source_name,
+            "source_url": source_url,
             "retrieved_at": retrieved_at,
         }
 
@@ -232,6 +272,17 @@ class ProductRetrievalService:
             "provenance": provenance_section,
             "raw_sustainability": sustainability
         }
+
+    @classmethod
+    def _has_ingredient_status(cls, items: List[Dict[str, Any]], target_status: str) -> bool:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("validation_status") == target_status:
+                return True
+            if cls._has_ingredient_status(item.get("sub_ingredients") or [], target_status):
+                return True
+        return False
 
     @classmethod
     def _format_nutriments(cls, nutriments: Dict[str, Any]) -> Dict[str, Any]:
